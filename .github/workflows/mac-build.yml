@@ -1,0 +1,65 @@
+# Unsigned (ad-hoc signed) universal macOS build for local use.
+# Publishes KnightDrum_Mac.zip (AU + VST3) to the rolling "mac-latest" prerelease.
+name: Mac build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mac-build
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+
+      - name: Build
+        run: cmake --build build --config Release --parallel "$(sysctl -n hw.ncpu)"
+
+      - name: Ad-hoc sign
+        run: |
+          A=build/KnightDrum_artefacts/Release
+          for b in "$A/AU/KnightDrum.component" "$A/VST3/KnightDrum.vst3"; do
+            codesign --force --deep --sign - "$b"
+            codesign --verify --deep --strict --verbose=2 "$b"
+          done
+          lipo -archs "$A/AU/KnightDrum.component/Contents/MacOS/KnightDrum"
+          lipo -archs "$A/VST3/KnightDrum.vst3/Contents/MacOS/KnightDrum"
+
+      - name: auval
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R build/KnightDrum_artefacts/Release/AU/KnightDrum.component ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 2
+          auval -v aumu KdrM Ksnr
+
+      - name: Package
+        run: |
+          mkdir -p dist/KnightDrum_Mac
+          cp -R build/KnightDrum_artefacts/Release/AU/KnightDrum.component dist/KnightDrum_Mac/
+          cp -R build/KnightDrum_artefacts/Release/VST3/KnightDrum.vst3 dist/KnightDrum_Mac/
+          ditto -c -k --keepParent dist/KnightDrum_Mac dist/KnightDrum_Mac.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KnightDrum_Mac
+          path: dist/KnightDrum_Mac.zip
+
+      - name: Publish mac-latest prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete mac-latest --cleanup-tag --yes 2>/dev/null || true
+          gh release create mac-latest dist/KnightDrum_Mac.zip --target "$GITHUB_SHA" --prerelease \
+            --title "Mac build ${GITHUB_SHA::7}" \
+            --notes "Ad-hoc signed universal AU + VST3 from ${GITHUB_REF_NAME} @ ${GITHUB_SHA}. For local use only."
